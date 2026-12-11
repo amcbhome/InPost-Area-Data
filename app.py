@@ -1,387 +1,291 @@
+import math
+import time
+from typing import Any
 
-import streamlit as st
+import folium
 import pandas as pd
 import requests
-import folium
-
-from streamlit_folium import st_folium
+import streamlit as st
 from folium.plugins import MarkerCluster
-from geopy.distance import geodesic
-from datetime import datetime, timezone
+from streamlit_folium import st_folium
+
+st.set_page_config(page_title="InPost Glasgow APM Network", page_icon="📦", layout="wide")
+
+# Approximate Glasgow study boundary: west, south, east, north.
+GLASGOW_BBOX = (-4.45, 55.78, -4.05, 55.95)
+OVERPASS_URLS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
+OSRM_URL = "https://router.project-osrm.org"
+USER_AGENT = "InPostGlasgowNetworkStudy/1.0 (Streamlit portfolio project)"
 
 
-# --------------------------------------------------
-# PAGE CONFIGURATION
-# --------------------------------------------------
-
-st.set_page_config(
-    page_title="InPost Stirling Network",
-    page_icon="📦",
-    layout="wide"
-)
-
-st.title("📦 InPost Stirling – Geospatial Network")
-st.caption(
-    "Geographical mapping and distance analysis "
-    "of InPost Automated Parcel Machines"
-)
-
-# Stirling city centre reference
-STIRLING_CENTRE = (56.1165, -3.9369)
-
-# Initial study boundary: Stirling and surrounding areas
-BBOX = (56.07, -4.02, 56.17, -3.82)
-
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-
-
-# --------------------------------------------------
-# DATA RETRIEVAL
-# --------------------------------------------------
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_locker_data():
-
-    south, west, north, east = BBOX
-
-    query = f"""
-    [out:json][timeout:45];
+def overpass_query() -> str:
+    west, south, east, north = GLASGOW_BBOX
+    bbox = f"{south},{west},{north},{east}"
+    # Search parcel-locker objects only. Filtering to InPost below excludes
+    # staffed parcel shops and lockers belonging to other operators.
+    return f"""
+    [out:json][timeout:60];
     (
-      nwr["amenity"="parcel_locker"]
-         ["brand"~"InPost",i]
-         ({south},{west},{north},{east});
-
-      nwr["amenity"="parcel_locker"]
-         ["operator"~"InPost",i]
-         ({south},{west},{north},{east});
-
-      nwr["amenity"="parcel_locker"]
-         ["name"~"InPost",i]
-         ({south},{west},{north},{east});
+      node["amenity"="parcel_locker"]({bbox});
+      way["amenity"="parcel_locker"]({bbox});
+      relation["amenity"="parcel_locker"]({bbox});
     );
     out center tags;
     """
 
-    response = requests.post(
-        OVERPASS_URL,
-        data={"data": query},
-        timeout=60,
-        headers={"User-Agent": "InPostStirlingPortfolio/1.0"}
-    )
 
-    response.raise_for_status()
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_inpost_apms() -> pd.DataFrame:
+    query = overpass_query()
+    headers = {"User-Agent": USER_AGENT}
+    last_error = None
 
-    elements = response.json().get("elements", [])
+    for endpoint in OVERPASS_URLS:
+        try:
+            response = requests.post(
+                endpoint, data={"data": query}, headers=headers, timeout=90
+            )
+            response.raise_for_status()
+            payload = response.json()
+            rows = []
 
-    records = []
-    seen = set()
+            for element in payload.get("elements", []):
+                tags = element.get("tags", {})
+                identity = " ".join(
+                    str(tags.get(k, ""))
+                    for k in ("brand", "operator", "name", "brand:wikidata")
+                ).lower()
+                if "inpost" not in identity:
+                    continue
 
-    for element in elements:
+                if element.get("type") == "node":
+                    lat, lon = element.get("lat"), element.get("lon")
+                else:
+                    centre = element.get("center", {})
+                    lat, lon = centre.get("lat"), centre.get("lon")
 
-        osm_id = element.get("id")
+                if lat is None or lon is None:
+                    continue
 
-        if osm_id in seen:
-            continue
+                address_parts = [
+                    tags.get("addr:housenumber", ""),
+                    tags.get("addr:street", ""),
+                    tags.get("addr:suburb", ""),
+                    tags.get("addr:city", ""),
+                    tags.get("addr:postcode", ""),
+                ]
+                address = ", ".join(str(x).strip() for x in address_parts if str(x).strip())
 
-        seen.add(osm_id)
+                rows.append({
+                    "osm_type": element.get("type"),
+                    "osm_id": element.get("id"),
+                    "location_name": tags.get("name") or tags.get("brand") or "InPost APM",
+                    "address": address,
+                    "postcode": tags.get("addr:postcode", ""),
+                    "latitude": float(lat),
+                    "longitude": float(lon),
+                    "brand": tags.get("brand", ""),
+                    "operator": tags.get("operator", ""),
+                    "source": "OpenStreetMap",
+                })
 
-        tags = element.get("tags", {})
+            df = pd.DataFrame(rows)
+            if df.empty:
+                return pd.DataFrame(columns=[
+                    "osm_type", "osm_id", "location_name", "address", "postcode",
+                    "latitude", "longitude", "brand", "operator", "source"
+                ])
 
-        lat = element.get("lat")
-        lon = element.get("lon")
+            df = df.drop_duplicates(subset=["latitude", "longitude"])
+            return df.sort_values(["location_name", "postcode"]).reset_index(drop=True)
 
-        # Ways and relations use their centre coordinates
-        if lat is None:
-            centre = element.get("center", {})
-            lat = centre.get("lat")
-            lon = centre.get("lon")
+        except Exception as exc:
+            last_error = exc
 
-        if lat is None or lon is None:
-            continue
-
-        records.append({
-            "OSM ID": osm_id,
-            "Name": tags.get("name", "InPost Locker"),
-            "Address": tags.get("addr:street", ""),
-            "Postcode": tags.get("addr:postcode", ""),
-            "Brand": tags.get("brand", ""),
-            "Operator": tags.get("operator", ""),
-            "Latitude": lat,
-            "Longitude": lon,
-            "Source": "OpenStreetMap"
-        })
-
-    return pd.DataFrame(records)
+    raise RuntimeError(f"Could not retrieve OpenStreetMap data. Last error: {last_error}")
 
 
-# --------------------------------------------------
-# DISTANCE CALCULATIONS
-# --------------------------------------------------
-
-def calculate_distances(df):
-
-    if df.empty:
-        return df
-
-    df = df.copy()
-
-    df["Centre Distance (miles)"] = df.apply(
-        lambda row: round(
-            geodesic(
-                STIRLING_CENTRE,
-                (row["Latitude"], row["Longitude"])
-            ).miles,
-            2
-        ),
-        axis=1
-    )
-
-    nearest_distances = []
-
-    for index, row in df.iterrows():
-
-        current = (row["Latitude"], row["Longitude"])
-
-        other_locations = df.drop(index)
-
-        if other_locations.empty:
-            nearest_distances.append(None)
-            continue
-
-        distances = other_locations.apply(
-            lambda other: geodesic(
-                current,
-                (other["Latitude"], other["Longitude"])
-            ).miles,
-            axis=1
+def road_distance_matrix(df: pd.DataFrame) -> pd.DataFrame:
+    """Return OSRM driving distances in miles for all selected APM pairs."""
+    if len(df) < 2:
+        raise ValueError("At least two APMs are needed for a distance matrix.")
+    if len(df) > 90:
+        raise ValueError(
+            "The public OSRM demo service is limited for large matrices. "
+            "Select a smaller sample of up to 90 APMs."
         )
 
-        nearest_distances.append(round(distances.min(), 2))
+    coords = ";".join(
+        f"{row.longitude:.6f},{row.latitude:.6f}"
+        for row in df.itertuples(index=False)
+    )
+    url = f"{OSRM_URL}/table/v1/driving/{coords}"
+    response = requests.get(
+        url,
+        params={"annotations": "distance,duration"},
+        headers={"User-Agent": USER_AGENT},
+        timeout=120,
+    )
+    response.raise_for_status()
+    result = response.json()
 
-    df["Nearest Locker (miles)"] = nearest_distances
+    if result.get("code") != "Ok":
+        raise RuntimeError(f"OSRM returned: {result.get('code', 'unknown error')}")
 
-    return df
+    miles = [
+        [None if value is None else round(value / 1609.344, 2) for value in row]
+        for row in result["distances"]
+    ]
+    labels = [
+        f"{row.location_name} ({row.postcode or row.osm_id})"
+        for row in df.itertuples(index=False)
+    ]
+    return pd.DataFrame(miles, index=labels, columns=labels)
 
 
-# --------------------------------------------------
-# SIDEBAR
-# --------------------------------------------------
+def make_map(df: pd.DataFrame) -> folium.Map:
+    centre = [df["latitude"].mean(), df["longitude"].mean()]
+    m = folium.Map(location=centre, zoom_start=12, control_scale=True)
+    cluster = MarkerCluster(name="InPost APMs").add_to(m)
 
-st.sidebar.header("Network Controls")
+    for row in df.itertuples(index=False):
+        popup = (
+            f"<b>{row.location_name}</b><br>"
+            f"{row.address or 'Address not recorded in OpenStreetMap'}<br>"
+            f"Postcode: {row.postcode or 'Not recorded'}<br>"
+            f"OSM ID: {row.osm_type}/{row.osm_id}"
+        )
+        folium.Marker(
+            [row.latitude, row.longitude],
+            popup=folium.Popup(popup, max_width=320),
+            tooltip=row.location_name,
+            icon=folium.Icon(color="blue", icon="inbox", prefix="fa"),
+        ).add_to(cluster)
 
-if st.sidebar.button("Refresh OpenStreetMap data"):
-    get_locker_data.clear()
-    st.rerun()
+    folium.LayerControl().add_to(m)
+    return m
 
-st.sidebar.caption(
-    "Data is retrieved from OpenStreetMap. "
-    "Coverage depends on community mapping."
+
+st.title("📦 InPost Glasgow – APM Network Analysis")
+st.caption(
+    "A geospatial and operational-research study of InPost Automated Parcel Machines. "
+    "Staffed parcel shops and other locker operators are excluded."
 )
 
+with st.sidebar:
+    st.header("Study controls")
+    st.write("Study area: Glasgow (approximate bounding box)")
+    if st.button("Refresh OpenStreetMap data", use_container_width=True):
+        fetch_inpost_apms.clear()
+        st.rerun()
 
-# --------------------------------------------------
-# LOAD DATA
-# --------------------------------------------------
+    st.divider()
+    st.write("Road routing uses the public OSRM demo server and OpenStreetMap road data.")
 
 try:
-
-    with st.spinner("Retrieving Stirling locker locations..."):
-        df = get_locker_data()
-
-except requests.RequestException as error:
-
-    st.error(f"Unable to retrieve OpenStreetMap data: {error}")
+    with st.spinner("Retrieving InPost APM records from OpenStreetMap..."):
+        apms = fetch_inpost_apms()
+except Exception as exc:
+    st.error(str(exc))
     st.info(
-        "Please retry later. The Overpass service may be temporarily "
-        "unavailable."
+        "The map depends on OpenStreetMap tagging and public Overpass availability. "
+        "A missing result does not prove that an InPost APM does not exist."
     )
     st.stop()
 
-if df.empty:
-
+if apms.empty:
     st.warning(
-        "No InPost APM records were returned. "
-        "This does not mean that Stirling has no lockers. "
-        "OpenStreetMap coverage may be incomplete."
+        "No InPost APMs were found by this OpenStreetMap query in the study boundary. "
+        "This is a data-coverage limitation, not evidence that Glasgow has no InPost lockers."
     )
     st.stop()
 
-df = calculate_distances(df)
+c1, c2, c3 = st.columns(3)
+c1.metric("APMs found in OSM", len(apms))
+c2.metric("Records with address", int(apms["address"].ne("").sum()))
+c3.metric("Records with postcode", int(apms["postcode"].ne("").sum()))
 
-# --------------------------------------------------
-# KPI SUMMARY
-# --------------------------------------------------
-
-col1, col2, col3 = st.columns(3)
-
-col1.metric(
-    "Mapped APM records",
-    len(df)
+tab_map, tab_register, tab_routes = st.tabs(
+    ["Map", "APM register", "Road distances"]
 )
 
-col2.metric(
-    "Average distance from centre",
-    f"{df['Centre Distance (miles)'].mean():.2f} miles"
-)
+with tab_map:
+    st_folium(make_map(apms), use_container_width=True, height=600)
 
-col3.metric(
-    "Average nearest-neighbour distance",
-    f"{df['Nearest Locker (miles)'].mean():.2f} miles"
-)
+with tab_register:
+    st.subheader("InPost APM register")
+    st.dataframe(
+        apms[[
+            "location_name", "address", "postcode",
+            "latitude", "longitude", "osm_type", "osm_id", "source"
+        ]],
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.download_button(
+        "Download APM register (CSV)",
+        apms.to_csv(index=False).encode("utf-8"),
+        file_name="inpost_glasgow_apm_register.csv",
+        mime="text/csv",
+    )
+    st.caption(
+        "Address fields are shown as recorded in OpenStreetMap. Blank address fields "
+        "need checking against InPost's official location information."
+    )
 
+with tab_routes:
+    st.subheader("Road-distance matrix")
+    st.write(
+        "Calculate driving distances along the OpenStreetMap road network. "
+        "These are route distances, not straight-line distances or live-traffic estimates."
+    )
 
-# --------------------------------------------------
-# INTERACTIVE MAP
-# --------------------------------------------------
+    max_select = min(len(apms), 90)
+    if len(apms) > 90:
+        st.warning("Select no more than 90 APMs for the public OSRM matrix request.")
 
-st.subheader("Geographical distribution")
-
-m = folium.Map(
-    location=STIRLING_CENTRE,
-    zoom_start=13,
-    tiles="OpenStreetMap"
-)
-
-cluster = MarkerCluster().add_to(m)
-
-# Stirling city centre reference
-folium.Marker(
-    STIRLING_CENTRE,
-    tooltip="Stirling City Centre",
-    popup="Distance reference point",
-    icon=folium.Icon(color="red", icon="info-sign")
-).add_to(m)
-
-for _, row in df.iterrows():
-
-    popup = f"""
-    <b>{row['Name']}</b><br>
-    Address: {row['Address']}<br>
-    Postcode: {row['Postcode']}<br>
-    Centre distance: {row['Centre Distance (miles)']} miles<br>
-    Nearest locker: {row['Nearest Locker (miles)']} miles<br>
-    OSM ID: {row['OSM ID']}
-    """
-
-    folium.Marker(
-        location=[
-            row["Latitude"],
-            row["Longitude"]
-        ],
-        tooltip=row["Name"],
-        popup=folium.Popup(popup, max_width=300),
-        icon=folium.Icon(
-            color="blue",
-            icon="inbox"
-        )
-    ).add_to(cluster)
-
-folium.Circle(
-    STIRLING_CENTRE,
-    radius=1609.34,
-    color="green",
-    fill=False,
-    tooltip="One mile from city centre"
-).add_to(m)
-
-st_folium(
-    m,
-    width=None,
-    height=600,
-    returned_objects=[]
-)
-
-
-# --------------------------------------------------
-# LOCATION REGISTER
-# --------------------------------------------------
-
-st.subheader("Locker location register")
-
-search = st.text_input(
-    "Search by location, address or postcode"
-)
-
-filtered = df.copy()
-
-if search:
-
-    filtered = filtered[
-        filtered.astype(str).apply(
-            lambda column: column.str.contains(
-                search,
-                case=False,
-                na=False
-            )
-        ).any(axis=1)
+    labels = [
+        f"{r.location_name} | {r.postcode or 'No postcode'} | OSM {r.osm_id}"
+        for r in apms.itertuples(index=False)
     ]
-
-display_columns = [
-    "OSM ID",
-    "Name",
-    "Address",
-    "Postcode",
-    "Latitude",
-    "Longitude",
-    "Centre Distance (miles)",
-    "Nearest Locker (miles)"
-]
-
-st.dataframe(
-    filtered[display_columns],
-    use_container_width=True,
-    hide_index=True
-)
-
-
-# --------------------------------------------------
-# EXPORT
-# --------------------------------------------------
-
-csv = df.to_csv(index=False).encode("utf-8")
-
-st.download_button(
-    label="Download locker dataset (CSV)",
-    data=csv,
-    file_name="inpost_stirling_apms.csv",
-    mime="text/csv"
-)
-
-
-# --------------------------------------------------
-# DATA QUALITY
-# --------------------------------------------------
-
-with st.expander("Data source and methodology"):
-
-    st.write(
-        "Source: OpenStreetMap / Overpass API."
+    selected_labels = st.multiselect(
+        "APMs to include in the matrix",
+        options=labels,
+        default=labels[:max_select],
+        max_selections=90,
     )
 
-    st.write(
-        "Locations are selected using the amenity=parcel_locker "
-        "tag and InPost brand, operator or name information."
-    )
+    if st.button("Calculate road-distance matrix", type="primary"):
+        if len(selected_labels) < 2:
+            st.warning("Select at least two APMs.")
+        else:
+            selected_indices = [labels.index(label) for label in selected_labels]
+            subset = apms.iloc[selected_indices].reset_index(drop=True)
+            try:
+                with st.spinner("Calculating road distances with OSRM..."):
+                    matrix = road_distance_matrix(subset)
+                st.session_state["distance_matrix"] = matrix
+                st.success("Road-distance matrix calculated.")
+            except Exception as exc:
+                st.error(f"Could not calculate the matrix: {exc}")
 
-    st.write(
-        "Distances are geodesic straight-line distances, "
-        "not driving or walking distances."
-    )
+    if "distance_matrix" in st.session_state:
+        matrix = st.session_state["distance_matrix"]
+        st.dataframe(matrix, use_container_width=True)
+        st.download_button(
+            "Download road-distance matrix (CSV)",
+            matrix.to_csv().encode("utf-8"),
+            file_name="inpost_glasgow_road_distance_matrix_miles.csv",
+            mime="text/csv",
+        )
 
-    st.write(
-        "The dataset represents mapped records, not a verified "
-        "complete inventory of operational InPost lockers."
-    )
-
-    st.write(
-        "Stirling centre reference: 56.1165, -3.9369."
-    )
-
-    st.write(
-        "Last retrieved: "
-        + datetime.now(timezone.utc).strftime("%d %B %Y %H:%M UTC")
-    )
-
+st.divider()
 st.caption(
-    "InPost Stirling Geospatial Project | Python · Streamlit · Folium"
+    "Data limitations: this app discovers APMs tagged in OpenStreetMap, so coverage may "
+    "be incomplete or out of date. Verify the final location register against InPost's "
+    "official locator before using it for business conclusions. Public OSRM routing is "
+    "best-effort and may be subject to service limits."
 )
